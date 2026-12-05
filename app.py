@@ -354,7 +354,12 @@ except Exception as exc:
 uploaded_video = st.file_uploader("Upload a video", type=["mp4", "mov", "avi", "m4v"])
 
 if uploaded_video is not None:
-    st.video(uploaded_video)
+    file_size_mb = uploaded_video.size / (1024 * 1024)
+    st.success(
+        f"Video ready: {uploaded_video.name} "
+        f"({file_size_mb:.2f} MB)"
+    )
+
     if st.button("🔎 Analyze Video", type="primary"):
         with st.spinner("Sampling video frames and running predictions..."):
             try:
