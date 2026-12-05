@@ -31,7 +31,7 @@ st.set_page_config(
 MODEL_PATH = "disaster_classifier_5class.keras"
 LABELS_PATH = "disaster_classifier_5class_labels.json"
 IMAGE_SIZE = 224
-MAX_FRAMES = 12
+MAX_FRAMES = 24
 DEFAULT_LABELS = ["earthquake", "fire", "flood", "landslide", "normal"]
 
 # --------------------------------------------------
@@ -133,6 +133,26 @@ def output_to_probabilities(output):
     exp_values = np.exp(shifted)
     return exp_values / np.sum(exp_values, axis=1, keepdims=True)
 
+
+def aggregate_video_probabilities(frame_probs):
+    """Blend average frame scores with frame-level voting for video prediction.
+
+    This is a simple heuristic, not a calibrated probability. More frames help
+    cover short events, while voting reduces dependence on a few high-score frames.
+    """
+    frame_probs = np.asarray(frame_probs, dtype=np.float64)
+    if frame_probs.ndim != 2 or frame_probs.shape[0] == 0:
+        raise ValueError("No valid frame predictions were produced.")
+    mean_probs = np.mean(frame_probs, axis=0)
+    frame_votes = np.argmax(frame_probs, axis=1)
+    vote_share = np.bincount(frame_votes, minlength=frame_probs.shape[1]).astype(np.float64)
+    vote_share /= len(frame_votes)
+    combined = 0.7 * mean_probs + 0.3 * vote_share
+    total = combined.sum()
+    if total > 0:
+        combined /= total
+    return mean_probs, vote_share, combined
+
 # --------------------------------------------------
 # ONE-PAGE LANDSCAPE PDF REPORT
 # --------------------------------------------------
@@ -215,7 +235,7 @@ def make_pdf(video_name, labels, frames, timestamps, frame_probs, mean_probs):
     c.drawString(left_x, content_top - 10, "CLASS SCORES")
     c.setFont("Helvetica", 7.5)
     c.setFillColor(grey)
-    c.drawString(left_x, content_top - 22, "Mean score across sampled frames")
+    c.drawString(left_x, content_top - 22, "Combined video-level score")
 
     bar_top = content_top - 43
     bar_height = 14
@@ -373,10 +393,10 @@ if uploaded_video is not None:
                 if frame_probs.shape[1] != len(labels):
                     raise ValueError("Model output count does not match class labels.")
 
-                mean_probs = np.mean(frame_probs, axis=0)
-                final_idx = int(np.argmax(mean_probs))
+                mean_probs, vote_share, video_probs = aggregate_video_probabilities(frame_probs)
+                final_idx = int(np.argmax(video_probs))
                 final_label = labels[final_idx]
-                final_score = float(mean_probs[final_idx]) * 100
+                final_score = float(video_probs[final_idx]) * 100
                 frame_pred_idx = np.argmax(frame_probs, axis=1)
                 frame_top_scores = np.max(frame_probs, axis=1)
                 matching_count = int(np.sum(frame_pred_idx == final_idx))
@@ -388,16 +408,20 @@ if uploaded_video is not None:
                 c2.metric("Mean score for selected class", f"{final_score:.1f}%")
                 c3.metric("Frames matching top class", f"{matching_count}/{len(frames)} ({matching_rate:.0f}%)")
                 st.caption(
-                    "Frame match rate is the share of sampled frames whose top prediction matches the overall class. "
-                    "It is not the probability that a disaster is occurring."
+                    "The video-level score blends average frame scores (70%) and the share of frame-level votes (30%). "
+                    "This is a heuristic, not a calibrated probability or a guarantee of correctness. "
+                    "Frame match rate is not the probability that a disaster is occurring."
                 )
 
                 score_df = pd.DataFrame({
                     "Class": labels,
-                    "Mean score (%)": (mean_probs * 100).round(2)
-                }).sort_values("Mean score (%)", ascending=False)
-                st.subheader("Class scores across sampled frames")
-                st.bar_chart(score_df.set_index("Class")["Mean score (%)"])
+                    "Video-level score (%)": (video_probs * 100).round(2),
+                    "Mean frame score (%)": (mean_probs * 100).round(2),
+                    "Frame vote share (%)": (vote_share * 100).round(2),
+                }).sort_values("Video-level score (%)", ascending=False)
+                st.subheader("Video-level class scores")
+                st.dataframe(score_df, use_container_width=True, hide_index=True)
+                st.bar_chart(score_df.set_index("Class")["Video-level score (%)"])
 
                 frame_rows = []
                 for i, probs in enumerate(frame_probs):
@@ -429,7 +453,7 @@ if uploaded_video is not None:
 
                 pdf_bytes = make_pdf(
                     uploaded_video.name, labels, frames, timestamps,
-                    frame_probs, mean_probs
+                    frame_probs, video_probs
                 )
                 st.download_button(
                     "📄 Download one-page PDF report",
