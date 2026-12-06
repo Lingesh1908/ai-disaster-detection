@@ -1,632 +1,462 @@
-
 import io
 import json
 import os
 import tempfile
+from datetime import datetime
 
 import cv2
 import numpy as np
-import pandas as pd
 import streamlit as st
-import matplotlib
-matplotlib.use("Agg")
-
+import matplotlib.pyplot as plt
 from tensorflow.keras.models import load_model
-from reportlab.pdfgen import canvas
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.pagesizes import letter
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.platypus import (
+    SimpleDocTemplate,
+    Paragraph,
+    Spacer,
+    Table,
+    TableStyle,
+    Image as ReportLabImage,
+)
 
-
-# =========================================================
-# APP CONFIGURATION
-# =========================================================
+# ---------------------------------------------------------------------
+# App configuration
+# ---------------------------------------------------------------------
 st.set_page_config(
     page_title="AI Disaster Detection",
     page_icon="🌍",
     layout="wide",
 )
 
+APP_TITLE = "AI Disaster Detection"
+MODEL_PATH = "best_disaster_model.keras"
+LABELS_PATH = "disaster_classifier_5class_labels.json"
 IMAGE_SIZE = 224
 MAX_FRAMES = 24
-LABELS_PATH = "disaster_classifier_5class_labels.json"
 
-DEFAULT_LABELS = [
-    "earthquake",
-    "fire",
-    "flood",
-    "landslide",
-    "normal",
-]
-
-# These files must exist in the GitHub repository.
-# Models are loaded on demand, not all at once.
-MODEL_OPTIONS = {
-    "Original five-class model": "disaster_classifier_5class.keras",
-    "Best disaster model": "best_disaster_model.keras",
-    "Flood fine-tune — Stage 1": "flood_finetune_stage1_best.keras",
-    "Flood fine-tune — Stage 2": "flood_finetune_stage2_best.keras",
-    "Flood video adaptation — best": "flood_video_adapt_exp1_best.keras",
-    "Flood video adaptation — trained best": (
-        "flood_video_adapt_exp1_trained_best.keras"
-    ),
-}
+DEFAULT_LABELS = ["earthquake", "fire", "flood", "landslide", "normal"]
 
 
-# =========================================================
-# LABELS
-# =========================================================
-def load_labels(path):
-    if not os.path.exists(path):
+# ---------------------------------------------------------------------
+# Model and label loading
+# ---------------------------------------------------------------------
+@st.cache_data
+def load_labels(labels_path: str):
+    """Load class labels from JSON, or use the documented five-class order."""
+    if not os.path.isfile(labels_path):
         return DEFAULT_LABELS
 
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    with open(labels_path, "r", encoding="utf-8") as file:
+        data = json.load(file)
 
     if isinstance(data, list):
-        labels = data
-
+        labels = [str(item) for item in data]
     elif isinstance(data, dict):
-        if isinstance(data.get("class_names"), list):
-            labels = data["class_names"]
-
-        elif isinstance(data.get("labels"), list):
-            labels = data["labels"]
-
-        elif all(str(k).isdigit() for k in data):
-            labels = [
-                data[k]
-                for k in sorted(data, key=lambda x: int(x))
-            ]
-
-        elif all(
-            isinstance(v, int) and not isinstance(v, bool)
-            for v in data.values()
-        ):
-            labels = [
-                k for k, v in sorted(
-                    data.items(), key=lambda item: item[1]
-                )
-            ]
-
-        else:
-            raise ValueError("Unsupported labels JSON format.")
-
+        # Expected format: {"0": "earthquake", ...}
+        try:
+            labels = [str(data[str(i)]) for i in range(len(data))]
+        except (KeyError, TypeError):
+            # Also support a JSON dictionary whose keys are class names.
+            labels = [str(value) for value in data.values()]
     else:
-        raise ValueError("Unsupported labels JSON format.")
+        raise ValueError("The labels JSON must contain a list or dictionary.")
 
-    labels = [str(x) for x in labels]
-
-    if len(labels) != len(set(labels)):
-        raise ValueError("The labels file contains duplicate class names.")
-
+    if not labels:
+        raise ValueError("No class labels were found in the labels JSON.")
     return labels
 
 
-# =========================================================
-# MODEL LOADING
-# =========================================================
-@st.cache_resource(show_spinner="Loading selected model...")
-def get_model(model_path):
+@st.cache_resource
+def load_disaster_model(model_path: str):
+    """Load the configured model once per Streamlit process."""
     if not os.path.isfile(model_path):
         raise FileNotFoundError(
-            f"Model file '{model_path}' is missing from the repository. "
-            "Upload this .keras file to the same folder as app.py."
+            f"Model file '{model_path}' was not found. "
+            "Make sure it is committed in the same GitHub folder as app.py."
         )
+    return load_model(model_path, compile=False)
 
-    model = load_model(model_path, compile=False)
 
-    if isinstance(model.input_shape, list):
-        raise ValueError("This app expects a model with one image input.")
+def validate_model_and_labels(model, labels):
+    output_shape = model.output_shape
+    if isinstance(output_shape, list):
+        raise ValueError("This app expects a single-output classification model.")
 
-    if len(model.input_shape) != 4:
+    class_count = output_shape[-1]
+    if class_count is not None and int(class_count) != len(labels):
         raise ValueError(
-            f"Expected image input (batch, height, width, channels); "
-            f"received {model.input_shape}."
+            f"The model outputs {class_count} classes, but the labels file "
+            f"contains {len(labels)} labels. Check the model/labels pairing."
         )
 
-    if model.input_shape[-1] != 3:
-        raise ValueError("The model must accept three-channel RGB images.")
 
-    if isinstance(model.output_shape, list):
-        raise ValueError("This app expects a single model output.")
+# ---------------------------------------------------------------------
+# Video processing and inference
+# ---------------------------------------------------------------------
+def sample_video_frames(video_path: str, max_frames: int = MAX_FRAMES):
+    """Sample frames across the full video and resize to model input size."""
+    capture = cv2.VideoCapture(video_path)
+    if not capture.isOpened():
+        raise ValueError("OpenCV could not read this video file.")
 
-    labels = load_labels(LABELS_PATH)
-    output_count = int(model.output_shape[-1])
+    total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
 
-    if len(labels) != output_count:
+    if total_frames <= 0:
+        capture.release()
+        raise ValueError("The uploaded video contains no readable frames.")
+
+    frame_indices = np.linspace(
+        0, max(total_frames - 1, 0), num=min(max_frames, total_frames), dtype=int
+    )
+    sampled_frames = []
+    sampled_times = []
+    sampled_images = []
+
+    for frame_index in frame_indices:
+        capture.set(cv2.CAP_PROP_POS_FRAMES, int(frame_index))
+        success, frame_bgr = capture.read()
+        if not success or frame_bgr is None:
+            continue
+
+        frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        resized = cv2.resize(frame_rgb, (IMAGE_SIZE, IMAGE_SIZE))
+        sampled_frames.append(resized.astype(np.float32))
+        sampled_images.append(frame_rgb)
+
+        seconds = (float(frame_index) / fps) if fps > 0 else 0.0
+        sampled_times.append(seconds)
+
+    capture.release()
+
+    if not sampled_frames:
+        raise ValueError("No frames could be extracted from the uploaded video.")
+
+    # Keep pixel values in 0..255 to match the existing app's preprocessing.
+    batch = np.stack(sampled_frames, axis=0)
+    return batch, sampled_times, sampled_images, total_frames, fps
+
+
+def normalize_predictions(raw_predictions):
+    """Convert model output to per-class probabilities when possible."""
+    predictions = np.asarray(raw_predictions, dtype=np.float32)
+    if predictions.ndim == 2:
+        predictions = predictions[0]
+    predictions = np.nan_to_num(predictions, nan=0.0, posinf=0.0, neginf=0.0)
+
+    # If outputs do not resemble probabilities, apply softmax.
+    if (
+        np.any(predictions < 0)
+        or np.any(predictions > 1)
+        or not np.isclose(float(np.sum(predictions)), 1.0, atol=0.05)
+    ):
+        shifted = predictions - np.max(predictions)
+        exp_values = np.exp(shifted)
+        total = float(np.sum(exp_values))
+        predictions = exp_values / total if total > 0 else np.ones_like(exp_values) / len(exp_values)
+    else:
+        total = float(np.sum(predictions))
+        if total > 0:
+            predictions = predictions / total
+
+    return predictions
+
+
+def analyze_video(model, labels, video_path: str):
+    frames, times, original_images, total_frames, fps = sample_video_frames(video_path)
+
+    predictions = model.predict(frames, verbose=0)
+    predictions = np.asarray(predictions)
+
+    if predictions.ndim != 2:
         raise ValueError(
-            f"The model has {output_count} outputs but the labels "
-            f"file contains {len(labels)} labels."
+            "The model returned an unexpected prediction shape. "
+            "Expected one prediction vector per frame."
+        )
+    if predictions.shape[0] != len(frames):
+        raise ValueError("The model output count does not match the sampled frame count.")
+    if predictions.shape[1] != len(labels):
+        raise ValueError(
+            f"The model returned {predictions.shape[1]} classes, but "
+            f"{len(labels)} labels are configured."
         )
 
-    return model, labels
-
-
-# =========================================================
-# VIDEO FRAME EXTRACTION
-# =========================================================
-def extract_frames(video_bytes, suffix=".mp4"):
-    frames = []
-    timestamps = []
-    temp_path = None
-
-    try:
-        with tempfile.NamedTemporaryFile(
-            suffix=suffix, delete=False
-        ) as f:
-            f.write(video_bytes)
-            temp_path = f.name
-
-        cap = cv2.VideoCapture(temp_path)
-
-        if not cap.isOpened():
-            raise ValueError(
-                "Could not open this video. Try MP4, MOV, AVI, or M4V."
-            )
-
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        fps = float(cap.get(cv2.CAP_PROP_FPS))
-
-        if total_frames <= 0:
-            cap.release()
-            raise ValueError("No readable frames were found.")
-
-        indices = np.unique(
-            np.linspace(
-                0,
-                total_frames - 1,
-                min(MAX_FRAMES, total_frames),
-                dtype=int,
-            )
-        )
-
-        for index in indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(index))
-            ok, frame = cap.read()
-
-            if ok and frame is not None:
-                frames.append(frame)
-                timestamps.append(
-                    float(index) / fps if fps > 0 else float(index)
-                )
-
-        cap.release()
-
-    finally:
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
-
-    if not frames:
-        raise ValueError("Could not extract usable frames from this video.")
-
-    return frames, timestamps
-
-
-# =========================================================
-# PREPROCESSING AND PREDICTIONS
-# =========================================================
-def prepare_frames(frames):
-    prepared = []
-
-    for frame in frames:
-        resized = cv2.resize(
-            frame,
-            (IMAGE_SIZE, IMAGE_SIZE),
-            interpolation=cv2.INTER_AREA,
-        )
-        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-
-        # Preserve raw 0-255 pixel values, as in the existing app.
-        prepared.append(rgb.astype(np.float32))
-
-    return np.stack(prepared, axis=0)
-
-
-def output_to_probabilities(output):
-    output = np.asarray(output, dtype=np.float64)
-
-    if output.ndim == 1:
-        output = output.reshape(1, -1)
-
-    if not np.all(np.isfinite(output)):
-        raise ValueError("The model returned invalid predictions.")
-
-    already_probabilities = (
-        np.all(output >= 0)
-        and np.all(output <= 1)
-        and np.allclose(
-            output.sum(axis=1), 1.0, atol=1e-3
-        )
+    # Normalize each frame's output consistently.
+    frame_probabilities = np.stack(
+        [normalize_predictions(row) for row in predictions], axis=0
     )
 
-    if already_probabilities:
-        return output
+    frame_classes = np.argmax(frame_probabilities, axis=1)
+    frame_vote_share = np.bincount(
+        frame_classes, minlength=len(labels)
+    ).astype(np.float32)
+    frame_vote_share /= max(len(frame_classes), 1)
 
-    shifted = output - np.max(output, axis=1, keepdims=True)
-    exp_values = np.exp(shifted)
+    mean_probabilities = np.mean(frame_probabilities, axis=0)
+    # Blend average model confidence and the share of frames voting for each class.
+    final_probabilities = 0.70 * mean_probabilities + 0.30 * frame_vote_share
+    final_probabilities /= max(float(np.sum(final_probabilities)), 1e-12)
 
-    return exp_values / np.sum(
-        exp_values, axis=1, keepdims=True
-    )
+    best_index = int(np.argmax(final_probabilities))
+    frame_records = []
+    for i, probs in enumerate(frame_probabilities):
+        predicted_index = int(np.argmax(probs))
+        frame_records.append(
+            {
+                "Frame": i + 1,
+                "Time (s)": round(float(times[i]), 2),
+                "Prediction": labels[predicted_index],
+                "Confidence (%)": round(float(probs[predicted_index]) * 100, 2),
+            }
+        )
+
+    return {
+        "prediction": labels[best_index],
+        "confidence": float(final_probabilities[best_index]),
+        "probabilities": final_probabilities,
+        "frame_probabilities": frame_probabilities,
+        "frame_records": frame_records,
+        "sampled_times": times,
+        "sampled_images": original_images,
+        "total_frames": total_frames,
+        "fps": fps,
+        "sample_count": len(frames),
+    }
 
 
-def aggregate_video_probabilities(frame_probs):
-    mean_probs = np.mean(frame_probs, axis=0)
-
-    frame_votes = np.argmax(frame_probs, axis=1)
-
-    vote_share = np.bincount(
-        frame_votes, minlength=frame_probs.shape[1]
-    ).astype(np.float64)
-
-    vote_share /= len(frame_votes)
-
-    # Heuristic aggregation, not calibrated risk.
-    combined = 0.7 * mean_probs + 0.3 * vote_share
-    combined /= combined.sum()
-
-    return mean_probs, vote_share, combined
-
-
-# =========================================================
-# PDF REPORT
-# =========================================================
-def make_pdf(
-    video_name,
-    model_name,
-    labels,
-    timestamps,
-    frame_probs,
-    video_probs,
-):
+# ---------------------------------------------------------------------
+# PDF report generation
+# ---------------------------------------------------------------------
+def create_pdf_report(filename: str, result: dict, labels: list[str]) -> bytes:
     buffer = io.BytesIO()
-    page_w, page_h = landscape(A4)
-
-    pdf = canvas.Canvas(buffer, pagesize=(page_w, page_h))
-
-    navy = colors.HexColor("#123B52")
-    teal = colors.HexColor("#0E7490")
-    pale = colors.HexColor("#EAF3F6")
-    dark = colors.HexColor("#18212B")
-    grey = colors.HexColor("#5D6B75")
-
-    margin = 32
-    predicted_idx = int(np.argmax(video_probs))
-    predicted_label = labels[predicted_idx]
-
-    pdf.setFillColor(colors.white)
-    pdf.rect(0, 0, page_w, page_h, fill=1, stroke=0)
-
-    pdf.setFillColor(navy)
-    pdf.rect(0, page_h - 65, page_w, 65, fill=1, stroke=0)
-
-    pdf.setFillColor(colors.white)
-    pdf.setFont("Helvetica-Bold", 20)
-    pdf.drawString(margin, page_h - 32, "AI DISASTER DETECTION")
-
-    pdf.setFont("Helvetica", 9)
-    pdf.drawString(
-        margin, page_h - 49,
-        "VIDEO ANALYSIS REPORT",
+    document = SimpleDocTemplate(
+        buffer,
+        pagesize=letter,
+        rightMargin=42,
+        leftMargin=42,
+        topMargin=42,
+        bottomMargin=42,
     )
+    styles = getSampleStyleSheet()
+    story = []
 
-    pdf.setFillColor(dark)
-    pdf.setFont("Helvetica-Bold", 13)
-    pdf.drawString(
-        margin, page_h - 94,
-        f"Video: {video_name[:65]}",
+    story.append(Paragraph("AI Disaster Detection Report", styles["Title"]))
+    story.append(Spacer(1, 8))
+    story.append(
+        Paragraph(
+            f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            styles["Normal"],
+        )
     )
+    story.append(Paragraph(f"Video file: {filename}", styles["Normal"]))
+    story.append(Spacer(1, 12))
 
-    pdf.setFont("Helvetica", 10)
-    pdf.drawString(
-        margin, page_h - 113,
-        f"Selected model: {model_name}",
+    story.append(Paragraph("Overall result", styles["Heading2"]))
+    story.append(
+        Paragraph(
+            f"<b>Predicted class:</b> {result['prediction'].title()}<br/>"
+            f"<b>Confidence score:</b> {result['confidence'] * 100:.2f}%",
+            styles["Normal"],
+        )
     )
+    story.append(Spacer(1, 12))
 
-    pdf.setFillColor(pale)
-    pdf.roundRect(
-        margin, page_h - 164, page_w - 2 * margin, 36,
-        6, fill=1, stroke=0,
-    )
-
-    pdf.setFillColor(navy)
-    pdf.setFont("Helvetica-Bold", 13)
-    pdf.drawString(
-        margin + 12, page_h - 150,
-        f"Video-level prediction: {predicted_label.upper()}",
-    )
-
-    pdf.setFont("Helvetica", 10)
-    pdf.drawRightString(
-        page_w - margin - 12, page_h - 150,
-        f"Combined score: {video_probs[predicted_idx] * 100:.1f}%",
-    )
-
-    y = page_h - 195
-
-    pdf.setFillColor(dark)
-    pdf.setFont("Helvetica-Bold", 12)
-    pdf.drawString(margin, y, "Video-level class scores")
-    y -= 23
-
-    for i, label in enumerate(labels):
-        score = float(video_probs[i]) * 100
-
-        pdf.setFont("Helvetica", 10)
-        pdf.setFillColor(dark)
-        pdf.drawString(margin, y + 3, label.capitalize())
-
-        bar_x = margin + 125
-        bar_w = 300
-        bar_h = 12
-
-        pdf.setFillColor(colors.HexColor("#E5EBEF"))
-        pdf.roundRect(
-            bar_x, y, bar_w, bar_h, 3, fill=1, stroke=0
+    story.append(Paragraph("Class probability summary", styles["Heading2"]))
+    probability_rows = [["Class", "Score (%)"]]
+    order = np.argsort(result["probabilities"])[::-1]
+    for index in order:
+        probability_rows.append(
+            [labels[int(index)].title(), f"{result['probabilities'][index] * 100:.2f}%"]
         )
 
-        pdf.setFillColor(teal if i == predicted_idx else grey)
-        pdf.roundRect(
-            bar_x, y, max(1, bar_w * score / 100),
-            bar_h, 3, fill=1, stroke=0,
+    probability_table = Table(probability_rows, colWidths=[300, 120], repeatRows=1)
+    probability_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#234A73")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F2F5F8")]),
+                ("PADDING", (0, 0), (-1, -1), 7),
+            ]
         )
+    )
+    story.append(probability_table)
+    story.append(Spacer(1, 12))
 
-        pdf.setFillColor(dark)
-        pdf.drawRightString(
-            bar_x + bar_w + 48, y + 3, f"{score:.1f}%"
+    story.append(Paragraph("Video sampling details", styles["Heading2"]))
+    duration = (
+        result["total_frames"] / result["fps"] if result["fps"] > 0 else None
+    )
+    details = [
+        ["Sampled frames", str(result["sample_count"])],
+        ["Total video frames", str(result["total_frames"])],
+        ["Frame rate (FPS)", f"{result['fps']:.2f}" if result["fps"] > 0 else "Unknown"],
+        ["Duration", f"{duration:.2f} seconds" if duration is not None else "Unknown"],
+    ]
+    details_table = Table([["Metric", "Value"]] + details, colWidths=[210, 210], repeatRows=1)
+    details_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#234A73")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+                ("PADDING", (0, 0), (-1, -1), 7),
+            ]
         )
-        y -= 24
-
-    y -= 8
-    pdf.setFont("Helvetica-Bold", 12)
-    pdf.drawString(margin, y, "Sampled frame predictions")
-    y -= 21
-
-    pdf.setFillColor(navy)
-    pdf.rect(margin, y - 4, page_w - 2 * margin, 17, fill=1, stroke=0)
-
-    pdf.setFillColor(colors.white)
-    pdf.setFont("Helvetica-Bold", 8)
-    pdf.drawString(margin + 6, y + 2, "FRAME")
-    pdf.drawString(margin + 55, y + 2, "TIME")
-    pdf.drawString(margin + 135, y + 2, "PREDICTION")
-    pdf.drawString(margin + 280, y + 2, "TOP-CLASS SCORE")
-
-    y -= 15
-
-    for i, probs in enumerate(frame_probs):
-        if y < 48:
-            break
-
-        idx = int(np.argmax(probs))
-        score = float(probs[idx]) * 100
-
-        if i % 2 == 0:
-            pdf.setFillColor(pale)
-            pdf.rect(
-                margin, y - 3, page_w - 2 * margin, 16,
-                fill=1, stroke=0,
-            )
-
-        pdf.setFillColor(dark)
-        pdf.setFont("Helvetica", 8)
-        pdf.drawString(margin + 6, y + 2, str(i + 1))
-        pdf.drawString(margin + 55, y + 2, f"{timestamps[i]:.1f}s")
-        pdf.drawString(margin + 135, y + 2, labels[idx])
-        pdf.drawString(margin + 280, y + 2, f"{score:.1f}%")
-
-        y -= 16
-
-    pdf.setFillColor(colors.HexColor("#7A3E00"))
-    pdf.setFont("Helvetica", 8)
-    pdf.drawString(
-        margin, 23,
-        "Prototype only. Scores are not calibrated risk or official alerts. "
-        "Follow emergency authorities and human review.",
+    )
+    story.append(details_table)
+    story.append(Spacer(1, 12))
+    story.append(
+        Paragraph(
+            "Note: This is an AI model prediction, not a verified emergency assessment. "
+            "Use local emergency services and trusted official alerts for real-world decisions.",
+            styles["Italic"],
+        )
     )
 
-    pdf.save()
-    buffer.seek(0)
-
+    document.build(story)
     return buffer.getvalue()
 
 
-# =========================================================
-# STREAMLIT INTERFACE
-# =========================================================
+# ---------------------------------------------------------------------
+# Streamlit UI
+# ---------------------------------------------------------------------
 st.title("🌍 AI Disaster Detection")
-
 st.write(
-    "Analyze a video using one of your trained five-class "
-    "disaster classification models."
+    "Upload a video to estimate whether the sampled frames show earthquake, fire, "
+    "flood, landslide, or normal activity."
 )
 
-st.info(
-    "This is an experimental classification tool, not an official "
-    "emergency warning system. Verify important findings with official "
-    "alerts and human review."
-)
+st.info(f"Configured model: `{MODEL_PATH}`")
 
-st.subheader("1. Choose a trained model")
-
-model_name = st.selectbox(
-    "Model",
-    list(MODEL_OPTIONS.keys()),
-    index=0,
-)
-
-model_path = MODEL_OPTIONS[model_name]
-
-# Do not silently switch to another checkpoint if the selected file is absent.
-if not os.path.isfile(model_path):
-    st.warning(
-        f"The selected model file `{model_path}` is not yet in your "
-        "GitHub repository. Upload it to the same directory as `app.py` "
-        "before using this option."
+if not os.path.isfile(MODEL_PATH):
+    st.error(
+        f"The model file `{MODEL_PATH}` is missing. Add it to the same GitHub "
+        "directory as `app.py`, then reboot the Streamlit app."
     )
+    st.stop()
 
-st.caption(
-    "Only the selected model is loaded for inference. Models that are "
-    "missing from the repository cannot be used."
-)
+try:
+    labels = load_labels(LABELS_PATH)
+    model = load_disaster_model(MODEL_PATH)
+    validate_model_and_labels(model, labels)
+except Exception as exc:
+    st.error(f"Could not initialize the disaster detection model: {exc}")
+    st.stop()
+
+st.success("Model loaded and ready.")
 
 uploaded_video = st.file_uploader(
-    "2. Upload a video",
-    type=["mp4", "mov", "avi", "m4v"],
+    "Upload a video",
+    type=["mp4", "mov", "avi", "mkv", "mpeg", "mpg"],
+    help="For a reliable demo, use a short video with visible scenes.",
 )
 
 if uploaded_video is not None:
-    st.success(
-        f"Video ready: {uploaded_video.name} "
-        f"({uploaded_video.size / (1024 * 1024):.2f} MB)"
-    )
+    st.video(uploaded_video)
 
     if st.button("🔎 Analyze Video", type="primary"):
+        temporary_path = None
         try:
-            if not os.path.isfile(model_path):
-                raise FileNotFoundError(
-                    f"Selected model file is missing: {model_path}"
-                )
+            suffix = os.path.splitext(uploaded_video.name)[1] or ".mp4"
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
+                temp_file.write(uploaded_video.getvalue())
+                temporary_path = temp_file.name
 
-            with st.spinner("Loading model and analyzing video..."):
-                model, labels = get_model(model_path)
+            with st.spinner("Sampling video frames and running inference..."):
+                result = analyze_video(model, labels, temporary_path)
 
-                video_bytes = uploaded_video.getvalue()
-                suffix = (
-                    os.path.splitext(uploaded_video.name)[1].lower()
-                    or ".mp4"
-                )
+            st.divider()
+            st.subheader("Analysis result")
 
-                frames, timestamps = extract_frames(
-                    video_bytes, suffix=suffix
-                )
-
-                batch = prepare_frames(frames)
-
-                raw_output = model.predict(batch, verbose=0)
-                frame_probs = output_to_probabilities(raw_output)
-
-                if frame_probs.shape[1] != len(labels):
-                    raise ValueError(
-                        "The model output count does not match the labels."
-                    )
-
-                mean_probs, vote_share, video_probs = (
-                    aggregate_video_probabilities(frame_probs)
-                )
-
-            final_idx = int(np.argmax(video_probs))
-            final_label = labels[final_idx]
-            final_score = float(video_probs[final_idx]) * 100
-
-            frame_pred_idx = np.argmax(frame_probs, axis=1)
-            frame_top_scores = np.max(frame_probs, axis=1)
-
-            matching_count = int(
-                np.sum(frame_pred_idx == final_idx)
-            )
-            matching_rate = matching_count / len(frames) * 100
-
-            st.success("Video analysis completed.")
-
-            c1, c2, c3 = st.columns(3)
-            c1.metric("Predicted class", final_label.upper())
-            c2.metric("Combined model score", f"{final_score:.1f}%")
-            c3.metric(
-                "Frames matching prediction",
-                f"{matching_count}/{len(frames)} ({matching_rate:.0f}%)",
-            )
+            metric_col1, metric_col2, metric_col3 = st.columns(3)
+            metric_col1.metric("Predicted class", result["prediction"].title())
+            metric_col2.metric("Confidence score", f"{result['confidence'] * 100:.2f}%")
+            metric_col3.metric("Frames analyzed", result["sample_count"])
 
             st.caption(
-                "The combined score blends average frame scores (70%) "
-                "and frame-level voting (30%). It is a heuristic, not a "
-                "calibrated probability of a real-world disaster."
+                "The confidence score is the model's aggregated score for its predicted "
+                "class; it is not a guarantee that the prediction is correct."
             )
 
-            st.subheader("Video-level class scores")
-
-            score_df = pd.DataFrame({
-                "Class": labels,
-                "Video-level score (%)": (video_probs * 100).round(2),
-                "Mean frame score (%)": (mean_probs * 100).round(2),
-                "Frame vote share (%)": (vote_share * 100).round(2),
-            }).sort_values(
-                "Video-level score (%)", ascending=False
+            st.subheader("Class scores")
+            score_frame = (
+                __import__("pandas")
+                .DataFrame(
+                    {
+                        "Class": [label.title() for label in labels],
+                        "Score (%)": result["probabilities"] * 100,
+                    }
+                )
+                .sort_values("Score (%)", ascending=False)
+                .reset_index(drop=True)
             )
-
             st.dataframe(
-                score_df, use_container_width=True, hide_index=True
-            )
-
-            st.bar_chart(
-                score_df.set_index("Class")["Video-level score (%)"]
-            )
-
-            st.subheader("Frame-by-frame predictions")
-
-            frame_rows = []
-
-            for i, probs in enumerate(frame_probs):
-                idx = int(np.argmax(probs))
-
-                frame_rows.append({
-                    "Frame": i + 1,
-                    "Time (seconds)": round(float(timestamps[i]), 2),
-                    "Predicted class": labels[idx],
-                    "Top-class score (%)": round(
-                        float(probs[idx]) * 100, 2
-                    ),
-                })
-
-            st.dataframe(
-                pd.DataFrame(frame_rows),
+                score_frame.style.format({"Score (%)": "{:.2f}%"}),
                 use_container_width=True,
                 hide_index=True,
             )
 
-            st.subheader("Sampled video frames")
+            figure, axis = plt.subplots(figsize=(9, 4))
+            axis.bar(score_frame["Class"], score_frame["Score (%)"])
+            axis.set_ylabel("Score (%)")
+            axis.set_ylim(0, 100)
+            axis.set_title("Aggregated class scores")
+            axis.tick_params(axis="x", rotation=20)
+            figure.tight_layout()
+            st.pyplot(figure)
+            plt.close(figure)
 
-            columns = st.columns(3)
-
-            for i, frame in enumerate(frames):
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                idx = int(frame_pred_idx[i])
-
-                with columns[i % 3]:
-                    st.image(
-                        rgb,
-                        caption=(
-                            f"Frame {i + 1} • {timestamps[i]:.1f}s • "
-                            f"{labels[idx]} • "
-                            f"{frame_top_scores[i] * 100:.1f}%"
-                        ),
-                        use_container_width=True,
-                    )
-
-            pdf_bytes = make_pdf(
-                uploaded_video.name,
-                model_name,
-                labels,
-                timestamps,
-                frame_probs,
-                video_probs,
+            st.subheader("Frame-by-frame predictions")
+            import pandas as pd
+            st.dataframe(
+                pd.DataFrame(result["frame_records"]),
+                use_container_width=True,
+                hide_index=True,
             )
 
+            with st.expander("View sampled video frames"):
+                columns = st.columns(4)
+                for i, image_rgb in enumerate(result["sampled_images"]):
+                    with columns[i % 4]:
+                        st.image(
+                            image_rgb,
+                            caption=f"Sample {i + 1} · {result['sampled_times'][i]:.2f}s",
+                            use_container_width=True,
+                        )
+
+            report_bytes = create_pdf_report(
+                uploaded_video.name, result, labels
+            )
             st.download_button(
-                "📄 Download PDF report",
-                data=pdf_bytes,
+                label="📄 Download PDF Report",
+                data=report_bytes,
                 file_name="disaster_detection_report.pdf",
                 mime="application/pdf",
             )
 
         except Exception as exc:
             st.error(f"Video analysis failed: {exc}")
-            st.caption(
-                "Check the selected model file, model compatibility, "
-                "and Streamlit app logs if the error persists."
+            st.info(
+                "Check that the uploaded video is readable and that the model "
+                "uses 224×224 RGB frames with pixel values in the 0–255 range."
             )
+        finally:
+            if temporary_path and os.path.exists(temporary_path):
+                try:
+                    os.remove(temporary_path)
+                except OSError:
+                    pass
+else:
+    st.caption("Choose a video file above to begin analysis.")
 
 st.divider()
 st.caption(
-    "AI Disaster Detection • Educational classification prototype"
+    "Demo application only. Predictions may be wrong; do not use this tool as "
+    "the sole basis for emergency or safety-critical decisions."
 )
